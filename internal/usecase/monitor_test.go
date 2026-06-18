@@ -77,6 +77,25 @@ func TestMonitorServiceRunStopsOnCanceledContext(t *testing.T) {
 	}
 }
 
+func TestNormalizePollInterval(t *testing.T) {
+	tests := []struct {
+		name     string
+		interval time.Duration
+		want     time.Duration
+	}{
+		{name: "default", interval: 0, want: defaultPollInterval},
+		{name: "minimum", interval: time.Millisecond, want: minPollInterval},
+		{name: "configured", interval: 5 * time.Second, want: 5 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := normalizePollInterval(tt.interval); got != tt.want {
+				t.Fatalf("interval got %s want %s", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestMonitorServiceRunReturnsTickerPollError(t *testing.T) {
 	wantErr := errors.New("account transactions")
 	service := NewMonitorService(
@@ -123,6 +142,21 @@ func TestMonitorServicePollReturnsSenderError(t *testing.T) {
 	}
 }
 
+func TestMonitorServicePollReturnsStateLoadError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := writeTestFile(path, []byte(`{invalid json`)); err != nil {
+		t.Fatalf("write invalid state: %v", err)
+	}
+	service := NewMonitorService(
+		&fakeLedgerGateway{},
+		txstore.NewFileStore(path),
+	)
+
+	if err := service.poll(context.Background(), &fakeEventSender{}, "rAccount"); err == nil {
+		t.Fatalf("expected state load error")
+	}
+}
+
 func TestMonitorServicePollHandlesPagination(t *testing.T) {
 	ledger := &fakeLedgerGateway{txPages: []fakeTxPage{
 		{
@@ -164,7 +198,7 @@ type fakeEventSender struct {
 	err     error
 }
 
-func (f *fakeEventSender) Send(_ context.Context, _ any, eventID string) error {
+func (f *fakeEventSender) Send(_ context.Context, _ domain.TransactionEvent, eventID string) error {
 	f.calls++
 	f.eventID = eventID
 	return f.err

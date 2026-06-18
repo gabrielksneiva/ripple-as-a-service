@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,12 +16,30 @@ import (
 
 	"ripple-as-a-service/internal/config"
 	"ripple-as-a-service/internal/domain"
+	"ripple-as-a-service/internal/xrplsigner"
 )
 
 const (
 	integrationAccount = "r9cZA1mLK5R5Am25ArfXFmqgNwjZgnfk59"
 	integrationPeer    = "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1"
 )
+
+func buildSignSubmitTestXRP(t *testing.T, client *Client, source wallet.Wallet, destination, amountDrops string, wait bool) (domain.PaymentResult, error) {
+	t.Helper()
+	ctx := context.Background()
+	unsigned, err := client.BuildXRPPayment(ctx, source.ClassicAddress.String(), destination, amountDrops)
+	if err != nil {
+		return domain.PaymentResult{}, err
+	}
+	signed, err := xrplsigner.NewLocalSigner().SignPayment(ctx, domain.WalletCredentials{
+		Address: source.ClassicAddress.String(),
+		Seed:    domain.SensitiveString(source.Seed),
+	}, unsigned)
+	if err != nil {
+		return domain.PaymentResult{}, err
+	}
+	return client.SubmitSignedXRP(ctx, signed, wait)
+}
 
 func TestClientIntegrationBalanceDropsUsesAccountInfo(t *testing.T) {
 	server := newFakeXRPLServer(t, []fakeXRPLCall{
@@ -96,11 +115,12 @@ func TestClientIntegrationAccountTransactionsParsesPaymentsAndMarker(t *testing.
 						"hash": %q,
 						"ledger_index": 11,
 						"tx_json": {
-							"Account": %q,
-							"Amount": "1000000",
-							"Destination": %q,
-							"TransactionType": "Payment"
+						"Account": %q,
+						"Amount": "1000000",
+						"Destination": %q,
+						"TransactionType": "Payment"
 						},
+						"meta": {"TransactionResult": "tesSUCCESS"},
 						"validated": true
 					},
 					{
@@ -149,6 +169,7 @@ func TestClientIntegrationAccountTransactionsParsesPaymentsAndMarker(t *testing.
 							"Destination": %q,
 							"TransactionType": "Payment"
 						},
+						"meta": {"TransactionResult": "tesSUCCESS"},
 						"validated": true
 					}
 				],
@@ -211,7 +232,56 @@ func TestClientIntegrationAccountTransactionsParsesPaymentsAndMarker(t *testing.
 	server.assertDone()
 }
 
-func TestClientIntegrationSendXRPSignsAndSubmitsBlob(t *testing.T) {
+func TestClientIntegrationAccountTransactionsSkipsValidatedPaymentWithoutTesSuccessMeta(t *testing.T) {
+	const txHash = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+	server := newFakeXRPLServer(t, []fakeXRPLCall{
+		{
+			method: "account_tx",
+			result: fmt.Sprintf(`{
+				"account": %q,
+				"ledger_index_min": 20,
+				"ledger_index_max": 20,
+				"limit": 1,
+				"transactions": [
+					{
+						"hash": %q,
+						"ledger_index": 20,
+						"tx_json": {
+							"Account": %q,
+							"Amount": "1000000",
+							"Destination": %q,
+							"TransactionType": "Payment"
+						},
+						"validated": true
+					}
+				],
+				"validated": true
+			}`, integrationAccount, txHash, integrationAccount, integrationPeer),
+		},
+	})
+	defer server.Close()
+
+	client, err := New("testnet", server.URL, time.Second)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	events, maxLedger, marker, err := client.AccountTransactions(context.Background(), integrationAccount, 20, 1, nil)
+	if err != nil {
+		t.Fatalf("AccountTransactions() error = %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("events len = %d, want 0 for validated tx without meta tesSUCCESS: %#v", len(events), events)
+	}
+	if maxLedger != 0 {
+		t.Fatalf("maxLedger = %d, want 0 when no event is emitted", maxLedger)
+	}
+	if marker != nil {
+		t.Fatalf("marker = %#v, want nil", marker)
+	}
+	server.assertDone()
+}
+
+func TestClientIntegrationBuildSignSubmitSubmitsBlob(t *testing.T) {
 	source, err := wallet.New(crypto.ED25519())
 	if err != nil {
 		t.Fatalf("create wallet: %v", err)
@@ -307,12 +377,9 @@ func TestClientIntegrationSendXRPSignsAndSubmitsBlob(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	result, err := client.SendXRP(context.Background(), domain.WalletCredentials{
-		Address: source.ClassicAddress.String(),
-		Seed:    domain.SensitiveString(source.Seed),
-	}, destination.ClassicAddress.String(), "1000", false)
+	result, err := buildSignSubmitTestXRP(t, client, source, destination.ClassicAddress.String(), "1000", false)
 	if err != nil {
-		t.Fatalf("SendXRPWallet() error = %v", err)
+		t.Fatalf("build/sign/submit error = %v", err)
 	}
 	if submittedBlob == "" {
 		t.Fatalf("expected signed blob to be submitted")
@@ -326,7 +393,52 @@ func TestClientIntegrationSendXRPSignsAndSubmitsBlob(t *testing.T) {
 	server.assertDone()
 }
 
-func TestClientIntegrationDomainSendXRPDerivesWallet(t *testing.T) {
+func TestClientIntegrationSubmitSignedXRPRejectsNonTesSuccessSubmit(t *testing.T) {
+	source, err := wallet.New(crypto.ED25519())
+	if err != nil {
+		t.Fatalf("create wallet: %v", err)
+	}
+	destination, err := wallet.New(crypto.ED25519())
+	if err != nil {
+		t.Fatalf("create destination wallet: %v", err)
+	}
+	server := newFakeXRPLServer(t, []fakeXRPLCall{
+		minimalAccountInfoCall(source.ClassicAddress.String()),
+		minimalServerInfoCall(),
+		minimalLedgerCall(),
+		{
+			method: "submit",
+			result: `{
+				"engine_result": "tecNO_DST",
+				"engine_result_code": 124,
+				"engine_result_message": "Destination does not exist.",
+				"accepted": true,
+				"applied": false,
+				"broadcast": true,
+				"kept": true,
+				"queued": false,
+				"open_ledger_cost": "10",
+				"validated_ledger_index": 321
+			}`,
+		},
+	})
+	defer server.Close()
+
+	client, err := New("testnet", server.URL, time.Second)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	_, err = buildSignSubmitTestXRP(t, client, source, destination.ClassicAddress.String(), "1000", false)
+	if err == nil {
+		t.Fatalf("expected non-tesSUCCESS submit to return an error")
+	}
+	if !strings.Contains(err.Error(), "tecNO_DST") && !strings.Contains(err.Error(), "tesSUCCESS") {
+		t.Fatalf("error should include engine result context, got %v", err)
+	}
+	server.assertDone()
+}
+
+func TestClientIntegrationBuildSignSubmitDerivesWallet(t *testing.T) {
 	source, err := wallet.New(crypto.ED25519())
 	if err != nil {
 		t.Fatalf("create wallet: %v", err)
@@ -357,12 +469,9 @@ func TestClientIntegrationDomainSendXRPDerivesWallet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFromConfig() error = %v", err)
 	}
-	result, err := client.SendXRP(context.Background(), domain.WalletCredentials{
-		Address: source.ClassicAddress.String(),
-		Seed:    domain.SensitiveString(source.Seed),
-	}, destination.ClassicAddress.String(), "1000", false)
+	result, err := buildSignSubmitTestXRP(t, client, source, destination.ClassicAddress.String(), "1000", false)
 	if err != nil {
-		t.Fatalf("SendXRP() error = %v", err)
+		t.Fatalf("build/sign/submit error = %v", err)
 	}
 	if result.State != domain.TransactionSubmitted {
 		t.Fatalf("state = %q", result.State)
@@ -373,7 +482,7 @@ func TestClientIntegrationDomainSendXRPDerivesWallet(t *testing.T) {
 	server.assertDone()
 }
 
-func TestClientIntegrationSendXRPWaitsForValidatedTransaction(t *testing.T) {
+func TestClientIntegrationSubmitSignedXRPWaitsForValidatedTransaction(t *testing.T) {
 	source, err := wallet.New(crypto.ED25519())
 	if err != nil {
 		t.Fatalf("create wallet: %v", err)
@@ -428,12 +537,9 @@ func TestClientIntegrationSendXRPWaitsForValidatedTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	result, err := client.SendXRP(context.Background(), domain.WalletCredentials{
-		Address: source.ClassicAddress.String(),
-		Seed:    domain.SensitiveString(source.Seed),
-	}, destination.ClassicAddress.String(), "1000", true)
+	result, err := buildSignSubmitTestXRP(t, client, source, destination.ClassicAddress.String(), "1000", true)
 	if err != nil {
-		t.Fatalf("SendXRP(wait) error = %v", err)
+		t.Fatalf("build/sign/submit wait error = %v", err)
 	}
 	if result.State != domain.TransactionConfirmed || !result.Validated {
 		t.Fatalf("result state=%q validated=%v", result.State, result.Validated)

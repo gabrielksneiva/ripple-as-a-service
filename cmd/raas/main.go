@@ -13,6 +13,7 @@ import (
 	appmodule "ripple-as-a-service/internal/app"
 	"ripple-as-a-service/internal/config"
 	"ripple-as-a-service/internal/domain"
+	"ripple-as-a-service/internal/ports"
 	"ripple-as-a-service/internal/usecase"
 	"ripple-as-a-service/internal/webhook"
 
@@ -36,17 +37,24 @@ func run(args []string) error {
 		return err
 	}
 	defer cleanup()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 	switch args[0] {
 	case "wallet":
+		deps.Logger.Info("cli command started", ports.LogField{Key: "command", Value: "wallet"}, ports.LogField{Key: "subcommand", Value: firstArg(args[1:])})
 		return runWallet(deps.Config, deps.Wallets, args[1:])
 	case "faucet":
-		return runFaucet(context.Background(), deps.Config, deps.Ledger)
+		deps.Logger.Info("cli command started", ports.LogField{Key: "command", Value: "faucet"})
+		return runFaucet(ctx, deps.Config, deps.Ledger)
 	case "balance":
-		return runBalance(context.Background(), deps.Config, deps.Ledger)
+		deps.Logger.Info("cli command started", ports.LogField{Key: "command", Value: "balance"})
+		return runBalance(ctx, deps.Config, deps.Ledger)
 	case "send":
-		return runSend(context.Background(), deps.Ledger, args[1:])
+		deps.Logger.Info("cli command started", ports.LogField{Key: "command", Value: "send"})
+		return runSend(ctx, deps.Ledger, args[1:])
 	case "monitor":
-		return runMonitor(deps.Config, deps.Wallets, deps.Monitor, args[1:])
+		deps.Logger.Info("cli command started", ports.LogField{Key: "command", Value: "monitor"})
+		return runMonitor(ctx, deps.Config, deps.Wallets, deps.Monitor, args[1:])
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -59,6 +67,14 @@ type dependencies struct {
 	Wallets *usecase.WalletService
 	Ledger  *usecase.LedgerService
 	Monitor *usecase.MonitorService
+	Logger  ports.Logger
+}
+
+func firstArg(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	return args[0]
 }
 
 func resolveDependencies() (dependencies, func(), error) {
@@ -153,7 +169,7 @@ func runSend(ctx context.Context, ledger *usecase.LedgerService, args []string) 
 	return nil
 }
 
-func runMonitor(cfg config.Config, wallets *usecase.WalletService, monitorSvc *usecase.MonitorService, args []string) error {
+func runMonitor(ctx context.Context, cfg config.Config, wallets *usecase.WalletService, monitorSvc *usecase.MonitorService, args []string) error {
 	fs := flag.NewFlagSet("monitor", flag.ContinueOnError)
 	webhookURL := fs.String("webhook-url", "", "webhook receiver URL")
 	interval := fs.Duration("poll-interval", 10*time.Second, "poll interval")
@@ -164,13 +180,15 @@ func runMonitor(cfg config.Config, wallets *usecase.WalletService, monitorSvc *u
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-	fmt.Printf("monitor_started address=%s network=%s interval=%s\n", wallet.Address, cfg.Network, interval.String())
+	return runMonitorWithContext(ctx, cfg, wallet.Address, monitorSvc, *webhookURL, *interval)
+}
+
+func runMonitorWithContext(ctx context.Context, cfg config.Config, address string, monitorSvc *usecase.MonitorService, webhookURL string, interval time.Duration) error {
+	fmt.Printf("monitor_started address=%s network=%s interval=%s\n", address, cfg.Network, interval.String())
 	return monitorSvc.Run(ctx, webhook.Sender{
-		URL:    *webhookURL,
+		URL:    webhookURL,
 		Secret: os.Getenv("RAAS_WEBHOOK_SECRET"),
-	}, wallet.Address, *interval)
+	}, address, interval)
 }
 
 func printHelp() {

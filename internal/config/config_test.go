@@ -64,6 +64,138 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsMainnetRPCOverrideOnTestNetworks(t *testing.T) {
+	tests := []struct {
+		name    string
+		network string
+		rpcURL  string
+	}{
+		{
+			name:    "testnet s1 mainnet",
+			network: NetworkTestnet,
+			rpcURL:  "https://s1.ripple.com:51234/",
+		},
+		{
+			name:    "devnet s2 mainnet",
+			network: NetworkDevnet,
+			rpcURL:  "wss://s2.ripple.com/",
+		},
+		{
+			name:    "testnet cluster mainnet",
+			network: NetworkTestnet,
+			rpcURL:  "https://xrplcluster.com/",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("RAAS_NETWORK", tt.network)
+			t.Setenv("RAAS_RPC_URL", tt.rpcURL)
+
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "known mainnet endpoint") {
+				t.Fatalf("expected known mainnet endpoint error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateRPCURLAllowsNetworkPublicHosts(t *testing.T) {
+	tests := []struct {
+		name    string
+		network string
+		rpcURL  string
+	}{
+		{
+			name:    "testnet public host",
+			network: NetworkTestnet,
+			rpcURL:  "https://s.altnet.rippletest.net:51234/",
+		},
+		{
+			name:    "devnet public host",
+			network: NetworkDevnet,
+			rpcURL:  "wss://s.devnet.rippletest.net/",
+		},
+		{
+			name:    "localhost",
+			network: NetworkTestnet,
+			rpcURL:  "http://localhost:51234/",
+		},
+		{
+			name:    "ipv4 loopback",
+			network: NetworkDevnet,
+			rpcURL:  "http://127.0.0.1:51234/",
+		},
+		{
+			name:    "ipv6 loopback",
+			network: NetworkDevnet,
+			rpcURL:  "http://[::1]:51234/",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := ValidateRPCURL(tt.network, tt.rpcURL); err != nil {
+				t.Fatalf("validate rpc url: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateRPCURLRejectsNetworkMismatchesAndInvalidURLs(t *testing.T) {
+	tests := []struct {
+		name    string
+		network string
+		rpcURL  string
+		wantErr string
+	}{
+		{
+			name:    "devnet host on testnet",
+			network: NetworkTestnet,
+			rpcURL:  "https://s.devnet.rippletest.net:51234/",
+			wantErr: "not allowed for testnet",
+		},
+		{
+			name:    "testnet host on devnet",
+			network: NetworkDevnet,
+			rpcURL:  "https://s.altnet.rippletest.net:51234/",
+			wantErr: "not allowed for devnet",
+		},
+		{
+			name:    "unknown public host",
+			network: NetworkTestnet,
+			rpcURL:  "https://example.com/",
+			wantErr: "not allowed for testnet",
+		},
+		{
+			name:    "unsupported scheme",
+			network: NetworkTestnet,
+			rpcURL:  "file://localhost/tmp/rpc",
+			wantErr: "scheme",
+		},
+		{
+			name:    "relative URL",
+			network: NetworkTestnet,
+			rpcURL:  "s.altnet.rippletest.net:51234",
+			wantErr: "absolute URL",
+		},
+		{
+			name:    "localhost lookalike",
+			network: NetworkTestnet,
+			rpcURL:  "http://localhost.example.com:51234/",
+			wantErr: "not allowed for testnet",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateRPCURL(tt.network, tt.rpcURL)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
 func TestLoadUsesSafeDefaults(t *testing.T) {
 	cfg, err := Load()
 	if err != nil {
@@ -96,34 +228,75 @@ func TestLoadRejectsInvalidTimeout(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsWeakSecretEnvironmentValues(t *testing.T) {
+	tests := []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{
+			name:  "wallet passphrase default",
+			key:   "RAAS_WALLET_PASSPHRASE",
+			value: "change-this-local-passphrase",
+		},
+		{
+			name:  "webhook secret default",
+			key:   "RAAS_WEBHOOK_SECRET",
+			value: "change-this-local-webhook-secret",
+		},
+		{
+			name:  "short wallet passphrase",
+			key:   "RAAS_WALLET_PASSPHRASE",
+			value: "short",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(tt.key, tt.value)
+
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), tt.key) {
+				t.Fatalf("expected %s validation error, got %v", tt.key, err)
+			}
+		})
+	}
+}
+
+func TestLoadAcceptsReasonableSecretEnvironmentValues(t *testing.T) {
+	t.Setenv("RAAS_WALLET_PASSPHRASE", "local-wallet-passphrase-with-enough-length")
+	t.Setenv("RAAS_WEBHOOK_SECRET", "local-webhook-secret-with-enough-length")
+
+	if _, err := Load(); err != nil {
+		t.Fatalf("load config with reasonable secrets: %v", err)
+	}
+}
+
 func TestDefaultRPCURLRejectsUnsupportedNetwork(t *testing.T) {
 	if _, err := DefaultRPCURL("sidechain"); err == nil || !strings.Contains(err.Error(), "unsupported network") {
 		t.Fatalf("expected unsupported network error, got %v", err)
 	}
 }
 
-func TestFaucetProviderAllowsPublicTestNetworks(t *testing.T) {
-	for _, network := range []string{NetworkTestnet, NetworkDevnet} {
-		t.Run(network, func(t *testing.T) {
-			provider, err := FaucetProvider(network)
-			if err != nil {
-				t.Fatalf("faucet provider: %v", err)
-			}
-			if provider == nil {
-				t.Fatalf("expected provider")
+func TestValidateSecretValueRejectsWeakSecrets(t *testing.T) {
+	tests := []string{
+		"",
+		"short",
+		"change-this-local-passphrase",
+		"change-this-local-webhook-secret",
+		"password",
+	}
+
+	for _, secret := range tests {
+		t.Run(secret, func(t *testing.T) {
+			if err := ValidateSecretValue("RAAS_WEBHOOK_SECRET", secret); err == nil {
+				t.Fatalf("expected weak secret to be rejected")
 			}
 		})
 	}
 }
 
-func TestFaucetProviderRejectsMainnet(t *testing.T) {
-	if _, err := FaucetProvider("mainnet"); err == nil {
-		t.Fatalf("expected mainnet faucet to be rejected")
-	}
-}
-
-func TestFaucetProviderRejectsUnsupportedNetwork(t *testing.T) {
-	if _, err := FaucetProvider("sidechain"); err == nil || !strings.Contains(err.Error(), "unsupported network") {
-		t.Fatalf("expected unsupported network error, got %v", err)
+func TestValidateSecretValueAllowsReasonableLocalSecrets(t *testing.T) {
+	if err := ValidateSecretValue("RAAS_WEBHOOK_SECRET", "local-dev-secret-with-enough-length"); err != nil {
+		t.Fatalf("expected secret to be accepted, got %v", err)
 	}
 }

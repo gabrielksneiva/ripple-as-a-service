@@ -5,9 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"ripple-as-a-service/internal/domain"
+	"ripple-as-a-service/internal/ports"
 	"ripple-as-a-service/internal/txstore"
 )
 
@@ -24,7 +27,7 @@ func TestLedgerServiceSendIsIdempotent(t *testing.T) {
 		},
 	}
 	state := txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json"))
-	service := NewLedgerService(wallets, ledger, state)
+	service := newTestLedgerService(wallets, ledger, state)
 	req := domain.PaymentRequest{
 		Destination:    "rDestination",
 		AmountDrops:    "1000000",
@@ -58,6 +61,113 @@ func TestLedgerServiceSendIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestLedgerServiceSendRejectsIdempotencyPayloadConflict(t *testing.T) {
+	wallets := &fakeWalletRepository{
+		wallet: domain.WalletCredentials{Address: "rSender", Seed: domain.SensitiveString("s-local-test")},
+	}
+	ledger := &fakeLedgerGateway{
+		sendResult: domain.PaymentResult{
+			TxHash:       "ABC123",
+			State:        domain.TransactionSubmitted,
+			EngineResult: "tesSUCCESS",
+		},
+	}
+	service := newTestLedgerService(wallets, ledger, txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")))
+	req := domain.PaymentRequest{
+		Destination:    "rDestination",
+		AmountDrops:    "1000000",
+		IdempotencyKey: "send-conflict",
+	}
+	if _, err := service.Send(context.Background(), "passphrase", req); err != nil {
+		t.Fatalf("first send: %v", err)
+	}
+	req.AmountDrops = "2000000"
+
+	_, err := service.Send(context.Background(), "passphrase", req)
+	if err == nil || !strings.Contains(err.Error(), "idempotency key conflict") {
+		t.Fatalf("expected idempotency conflict, got %v", err)
+	}
+	if ledger.sendCalls != 1 {
+		t.Fatalf("send calls got %d want 1", ledger.sendCalls)
+	}
+}
+
+func TestLedgerServiceSendRejectsCreatedRecordWithoutHash(t *testing.T) {
+	state := txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json"))
+	if err := state.Save(&domain.State{
+		Sends: map[string]domain.PaymentRecord{
+			"send-created": {
+				IdempotencyKey: "send-created",
+				Destination:    "rDestination",
+				AmountDrops:    "1000000",
+				State:          string(domain.TransactionCreated),
+			},
+		},
+		Events: map[string]domain.DeliveredEvent{},
+	}); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+	service := newTestLedgerService(&fakeWalletRepository{}, &fakeLedgerGateway{}, state)
+
+	_, err := service.Send(context.Background(), "passphrase", domain.PaymentRequest{
+		Destination:    "rDestination",
+		AmountDrops:    "1000000",
+		IdempotencyKey: "send-created",
+	})
+	if err == nil || !strings.Contains(err.Error(), "created state without tx hash") {
+		t.Fatalf("expected created state error, got %v", err)
+	}
+}
+
+func TestLedgerServiceSendSerializesConcurrentSameKey(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	wallets := &fakeWalletRepository{
+		wallet: domain.WalletCredentials{Address: "rSender", Seed: domain.SensitiveString("s-local-test")},
+	}
+	ledger := &fakeLedgerGateway{
+		sendResult: domain.PaymentResult{
+			TxHash:       "ABC123",
+			State:        domain.TransactionSubmitted,
+			EngineResult: "tesSUCCESS",
+		},
+		sendStarted: started,
+		sendRelease: release,
+	}
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	first := newTestLedgerService(wallets, ledger, txstore.NewFileStore(statePath))
+	second := newTestLedgerService(wallets, ledger, txstore.NewFileStore(statePath))
+	req := domain.PaymentRequest{
+		Destination:    "rDestination",
+		AmountDrops:    "1000000",
+		IdempotencyKey: "send-concurrent",
+	}
+
+	errs := make(chan error, 2)
+	go func() {
+		_, err := first.Send(context.Background(), "passphrase", req)
+		errs <- err
+	}()
+	<-started
+	go func() {
+		_, err := second.Send(context.Background(), "passphrase", req)
+		errs <- err
+	}()
+	close(release)
+
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("send %d returned error: %v", i, err)
+		}
+	}
+	if ledger.sendCalls != 1 {
+		t.Fatalf("send calls got %d want 1", ledger.sendCalls)
+	}
+	if wallets.loadCalls != 1 {
+		t.Fatalf("wallet loads got %d want 1", wallets.loadCalls)
+	}
+}
+
 func TestLedgerServiceSendFailureMarksFailed(t *testing.T) {
 	wantErr := errors.New("submit transaction")
 	wallets := &fakeWalletRepository{
@@ -65,7 +175,7 @@ func TestLedgerServiceSendFailureMarksFailed(t *testing.T) {
 	}
 	ledger := &fakeLedgerGateway{sendErr: wantErr}
 	state := txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json"))
-	service := NewLedgerService(wallets, ledger, state)
+	service := newTestLedgerService(wallets, ledger, state)
 	req := domain.PaymentRequest{
 		Destination:    "rDestination",
 		AmountDrops:    "1000000",
@@ -93,7 +203,7 @@ func TestLedgerServiceSendFailureMarksFailed(t *testing.T) {
 }
 
 func TestLedgerServiceSendRequiresIdempotencyKey(t *testing.T) {
-	service := NewLedgerService(
+	service := newTestLedgerService(
 		&fakeWalletRepository{},
 		&fakeLedgerGateway{},
 		txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")),
@@ -109,7 +219,7 @@ func TestLedgerServiceSendReturnsStateLoadError(t *testing.T) {
 	if err := writeTestFile(path, []byte(`{invalid json`)); err != nil {
 		t.Fatalf("write state: %v", err)
 	}
-	service := NewLedgerService(
+	service := newTestLedgerService(
 		&fakeWalletRepository{},
 		&fakeLedgerGateway{},
 		txstore.NewFileStore(path),
@@ -123,7 +233,7 @@ func TestLedgerServiceSendReturnsStateLoadError(t *testing.T) {
 
 func TestLedgerServiceSendReturnsWalletLoadError(t *testing.T) {
 	wantErr := errors.New("load wallet")
-	service := NewLedgerService(
+	service := newTestLedgerService(
 		&fakeWalletRepository{loadErr: wantErr},
 		&fakeLedgerGateway{},
 		txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")),
@@ -140,7 +250,7 @@ func TestLedgerServiceBalanceConvertsDrops(t *testing.T) {
 		wallet: domain.WalletCredentials{Address: "rSender", Seed: domain.SensitiveString("s-local-test")},
 	}
 	ledger := &fakeLedgerGateway{balanceDrops: "1234567"}
-	service := NewLedgerService(wallets, ledger, txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")))
+	service := newTestLedgerService(wallets, ledger, txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")))
 
 	address, drops, xrp, err := service.Balance(context.Background(), "passphrase")
 	if err != nil {
@@ -163,7 +273,7 @@ func TestLedgerServiceBalanceConvertsDrops(t *testing.T) {
 
 func TestLedgerServiceBalanceReturnsLedgerError(t *testing.T) {
 	wantErr := errors.New("balance unavailable")
-	service := NewLedgerService(
+	service := newTestLedgerService(
 		&fakeWalletRepository{wallet: domain.WalletCredentials{Address: "rSender"}},
 		&fakeLedgerGateway{balanceErr: wantErr},
 		txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")),
@@ -177,7 +287,7 @@ func TestLedgerServiceBalanceReturnsLedgerError(t *testing.T) {
 
 func TestLedgerServiceBalanceReturnsWalletError(t *testing.T) {
 	wantErr := errors.New("load wallet")
-	service := NewLedgerService(
+	service := newTestLedgerService(
 		&fakeWalletRepository{loadErr: wantErr},
 		&fakeLedgerGateway{},
 		txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")),
@@ -190,7 +300,7 @@ func TestLedgerServiceBalanceReturnsWalletError(t *testing.T) {
 }
 
 func TestLedgerServiceBalanceReturnsConversionError(t *testing.T) {
-	service := NewLedgerService(
+	service := newTestLedgerService(
 		&fakeWalletRepository{wallet: domain.WalletCredentials{Address: "rSender"}},
 		&fakeLedgerGateway{balanceDrops: "not-drops"},
 		txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")),
@@ -205,7 +315,7 @@ func TestLedgerServiceFaucetUsesLoadedWallet(t *testing.T) {
 	wallet := domain.WalletCredentials{Address: "rFundMe", Seed: domain.SensitiveString("s-local-test")}
 	wallets := &fakeWalletRepository{wallet: wallet}
 	ledger := &fakeLedgerGateway{}
-	service := NewLedgerService(wallets, ledger, txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")))
+	service := newTestLedgerService(wallets, ledger, txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")))
 
 	address, err := service.Faucet(context.Background(), "passphrase")
 	if err != nil {
@@ -215,17 +325,14 @@ func TestLedgerServiceFaucetUsesLoadedWallet(t *testing.T) {
 	if address != wallet.Address {
 		t.Fatalf("address got %q want %q", address, wallet.Address)
 	}
-	if ledger.fundedWallet.Address != wallet.Address {
-		t.Fatalf("funded wallet address got %q want %q", ledger.fundedWallet.Address, wallet.Address)
-	}
-	if ledger.fundedWallet.Seed.Reveal() != wallet.Seed.Reveal() {
-		t.Fatalf("funded wallet seed was not forwarded")
+	if ledger.fundedAddress != wallet.Address {
+		t.Fatalf("funded address got %q want %q", ledger.fundedAddress, wallet.Address)
 	}
 }
 
 func TestLedgerServiceFaucetReturnsFundError(t *testing.T) {
 	wantErr := errors.New("fund wallet")
-	service := NewLedgerService(
+	service := newTestLedgerService(
 		&fakeWalletRepository{wallet: domain.WalletCredentials{Address: "rFundMe"}},
 		&fakeLedgerGateway{fundErr: wantErr},
 		txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")),
@@ -238,7 +345,7 @@ func TestLedgerServiceFaucetReturnsFundError(t *testing.T) {
 
 func TestLedgerServiceFaucetReturnsWalletError(t *testing.T) {
 	wantErr := errors.New("load wallet")
-	service := NewLedgerService(
+	service := newTestLedgerService(
 		&fakeWalletRepository{loadErr: wantErr},
 		&fakeLedgerGateway{},
 		txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")),
@@ -288,21 +395,28 @@ func (f *fakeWalletRepository) ReadPublic() (domain.PublicWallet, error) {
 	return f.public, nil
 }
 
+func newTestLedgerService(wallets *fakeWalletRepository, ledger *fakeLedgerGateway, state *txstore.FileStore, loggers ...ports.Logger) *LedgerService {
+	return NewLedgerService(wallets, ledger, &fakePaymentSigner{}, state, loggers...)
+}
+
 type fakeLedgerGateway struct {
+	mu             sync.Mutex
 	fundErr        error
-	fundedWallet   domain.WalletCredentials
+	fundedAddress  string
 	balanceDrops   string
 	balanceErr     error
 	balanceAddress string
 	sendResult     domain.PaymentResult
 	sendErr        error
 	sendCalls      int
+	sendStarted    chan struct{}
+	sendRelease    chan struct{}
 	txPages        []fakeTxPage
 	txCalls        int
 }
 
-func (f *fakeLedgerGateway) Fund(_ context.Context, wallet domain.WalletCredentials) error {
-	f.fundedWallet = wallet
+func (f *fakeLedgerGateway) Fund(_ context.Context, address string) error {
+	f.fundedAddress = address
 	return f.fundErr
 }
 
@@ -314,12 +428,35 @@ func (f *fakeLedgerGateway) BalanceDrops(_ context.Context, address string) (str
 	return f.balanceDrops, nil
 }
 
-func (f *fakeLedgerGateway) SendXRP(_ context.Context, _ domain.WalletCredentials, _, _ string, _ bool) (domain.PaymentResult, error) {
+func (f *fakeLedgerGateway) BuildXRPPayment(_ context.Context, sourceAddress, destination, amountDrops string) (domain.UnsignedPayment, error) {
+	return domain.UnsignedPayment{Fields: map[string]any{
+		"Account":     sourceAddress,
+		"Destination": destination,
+		"Amount":      amountDrops,
+	}}, nil
+}
+
+func (f *fakeLedgerGateway) SubmitSignedXRP(_ context.Context, _ domain.SignedPayment, _ bool) (domain.PaymentResult, error) {
+	f.mu.Lock()
 	f.sendCalls++
+	sendCalls := f.sendCalls
+	f.mu.Unlock()
+	if sendCalls == 1 && f.sendStarted != nil {
+		close(f.sendStarted)
+	}
+	if sendCalls == 1 && f.sendRelease != nil {
+		<-f.sendRelease
+	}
 	if f.sendErr != nil {
 		return domain.PaymentResult{}, f.sendErr
 	}
 	return f.sendResult, nil
+}
+
+type fakePaymentSigner struct{}
+
+func (fakePaymentSigner) SignPayment(_ context.Context, _ domain.WalletCredentials, _ domain.UnsignedPayment) (domain.SignedPayment, error) {
+	return domain.SignedPayment{Blob: "signed-blob", Hash: "ABC123"}, nil
 }
 
 func (f *fakeLedgerGateway) AccountTransactions(_ context.Context, _ string, _ uint64, _ int, _ any) ([]domain.TransactionEvent, uint64, any, error) {

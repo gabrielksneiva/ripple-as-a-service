@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -23,6 +24,7 @@ const (
 	fileVersion = 1
 	saltSize    = 16
 	nonceSize   = 12
+	gcmTagSize  = 16
 	keySize     = 32
 )
 
@@ -80,27 +82,26 @@ func (r *Repository) ReadPublic() (domain.PublicWallet, error) {
 }
 
 func Create(path, passphrase string) (wallet.Wallet, error) {
-	if passphrase == "" {
-		return wallet.Wallet{}, errors.New("wallet passphrase is required")
-	}
-	if _, err := os.Stat(path); err == nil {
-		return wallet.Wallet{}, fmt.Errorf("wallet file already exists: %s", path)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return wallet.Wallet{}, fmt.Errorf("stat wallet file: %w", err)
+	if err := validatePassphrase(passphrase); err != nil {
+		return wallet.Wallet{}, err
 	}
 	w, err := wallet.New(crypto.ED25519())
 	if err != nil {
 		return wallet.Wallet{}, fmt.Errorf("create XRPL wallet: %w", err)
 	}
-	if err := Save(path, passphrase, w); err != nil {
+	if err := save(path, passphrase, w, false); err != nil {
 		return wallet.Wallet{}, err
 	}
 	return w, nil
 }
 
 func Save(path, passphrase string, w wallet.Wallet) error {
-	if passphrase == "" {
-		return errors.New("wallet passphrase is required")
+	return save(path, passphrase, w, true)
+}
+
+func save(path, passphrase string, w wallet.Wallet, overwrite bool) error {
+	if err := validatePassphrase(passphrase); err != nil {
+		return err
 	}
 	salt, err := randomBytes(saltSize)
 	if err != nil {
@@ -140,20 +141,17 @@ func Save(path, passphrase string, w wallet.Wallet) error {
 	if err != nil {
 		return fmt.Errorf("marshal wallet file: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("create wallet directory: %w", err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return fmt.Errorf("write wallet file: %w", err)
+	if err := atomicWriteFile(path, data, overwrite); err != nil {
+		return err
 	}
 	return nil
 }
 
 func Load(path, passphrase string) (wallet.Wallet, error) {
-	if passphrase == "" {
-		return wallet.Wallet{}, errors.New("wallet passphrase is required")
+	if err := validatePassphrase(passphrase); err != nil {
+		return wallet.Wallet{}, err
 	}
-	data, err := os.ReadFile(path)
+	data, err := readFileInRoot(path)
 	if err != nil {
 		return wallet.Wallet{}, fmt.Errorf("read wallet file: %w", err)
 	}
@@ -175,6 +173,15 @@ func Load(path, passphrase string) (wallet.Wallet, error) {
 	ciphertext, err := base64.StdEncoding.DecodeString(file.Ciphertext)
 	if err != nil {
 		return wallet.Wallet{}, fmt.Errorf("decode wallet ciphertext: %w", err)
+	}
+	if len(salt) != saltSize {
+		return wallet.Wallet{}, fmt.Errorf("invalid wallet salt size: got %d want %d", len(salt), saltSize)
+	}
+	if len(nonce) != nonceSize {
+		return wallet.Wallet{}, fmt.Errorf("invalid wallet nonce size: got %d want %d", len(nonce), nonceSize)
+	}
+	if len(ciphertext) < gcmTagSize {
+		return wallet.Wallet{}, fmt.Errorf("invalid wallet ciphertext size: got %d want at least %d", len(ciphertext), gcmTagSize)
 	}
 	key := deriveKey(passphrase, salt)
 	block, err := aes.NewCipher(key)
@@ -200,8 +207,18 @@ func Load(path, passphrase string) (wallet.Wallet, error) {
 	return w, nil
 }
 
+func validatePassphrase(passphrase string) error {
+	if passphrase == "" {
+		return errors.New("wallet passphrase is required")
+	}
+	if err := config.ValidateSecretValue("wallet passphrase", passphrase); err != nil {
+		return err
+	}
+	return nil
+}
+
 func ReadPublic(path string) (File, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileInRoot(path)
 	if err != nil {
 		return File{}, fmt.Errorf("read wallet file: %w", err)
 	}
@@ -213,6 +230,82 @@ func ReadPublic(path string) (File, error) {
 	file.Salt = ""
 	file.Nonce = ""
 	return file, nil
+}
+
+func readFileInRoot(path string) ([]byte, error) {
+	cleanPath := filepath.Clean(path)
+	root, err := os.OpenRoot(filepath.Dir(cleanPath))
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = root.Close()
+	}()
+	file, err := root.Open(filepath.Base(cleanPath))
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = file.Close()
+	}()
+	return io.ReadAll(file)
+}
+
+func atomicWriteFile(path string, data []byte, overwrite bool) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create wallet directory: %w", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil { // #nosec G302 -- wallet directory needs execute bit; wallet files are 0600.
+		return fmt.Errorf("secure wallet directory: %w", err)
+	}
+
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp wallet file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("secure temp wallet file: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp wallet file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp wallet file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp wallet file: %w", err)
+	}
+
+	if overwrite {
+		if err := os.Rename(tmpPath, path); err != nil {
+			return fmt.Errorf("write wallet file: %w", err)
+		}
+	} else {
+		if err := os.Link(tmpPath, path); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("wallet file already exists: %s", path)
+			}
+			return fmt.Errorf("create wallet file: %w", err)
+		}
+		_ = os.Remove(tmpPath)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return fmt.Errorf("secure wallet file: %w", err)
+	}
+	committed = true
+	return nil
 }
 
 func deriveKey(passphrase string, salt []byte) []byte {
