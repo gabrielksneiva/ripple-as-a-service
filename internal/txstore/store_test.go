@@ -1,10 +1,14 @@
 package txstore
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
+
+	"ripple-as-a-service/internal/domain"
 )
 
 func TestLoadMissingFileInitializesStore(t *testing.T) {
@@ -76,10 +80,10 @@ func TestStoreSaveLoadRoundTrip(t *testing.T) {
 
 func TestFileStoreLoadSaveRoundTrip(t *testing.T) {
 	fileStore := NewFileStore(filepath.Join(t.TempDir(), "state.json"))
-	store := &Store{
+	store := &domain.State{
 		LastLedger: 3,
-		Sends:      map[string]SendRecord{},
-		Events: map[string]EventRecord{
+		Sends:      map[string]domain.PaymentRecord{},
+		Events: map[string]domain.DeliveredEvent{
 			"3:ABC": {EventID: "3:ABC", TxHash: "ABC", LedgerIndex: 3},
 		},
 	}
@@ -98,6 +102,86 @@ func TestFileStoreLoadSaveRoundTrip(t *testing.T) {
 	if !loaded.SeenEvent("3:ABC") {
 		t.Fatalf("event was not restored")
 	}
+}
+
+func TestFileStoreUpdatePersistsMutation(t *testing.T) {
+	fileStore := NewFileStore(filepath.Join(t.TempDir(), "state.json"))
+
+	if err := fileStore.Update(func(state *domain.State) error {
+		state.LastLedger = 12
+		state.Sends["send-1"] = domain.PaymentRecord{
+			IdempotencyKey: "send-1",
+			Destination:    "rDestination",
+			AmountDrops:    "1000000",
+			State:          "submitted",
+		}
+		state.MarkEvent(domain.DeliveredEvent{EventID: "12:ABC", TxHash: "ABC", LedgerIndex: 12})
+		return nil
+	}); err != nil {
+		t.Fatalf("update state: %v", err)
+	}
+
+	loaded, err := fileStore.Load()
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if loaded.LastLedger != 12 {
+		t.Fatalf("last ledger got %d want 12", loaded.LastLedger)
+	}
+	if loaded.Sends["send-1"].Destination != "rDestination" {
+		t.Fatalf("send was not persisted: %#v", loaded.Sends["send-1"])
+	}
+	if !loaded.SeenEvent("12:ABC") {
+		t.Fatalf("event was not persisted")
+	}
+}
+
+func TestFileStoreUpdateDoesNotPersistFailedMutation(t *testing.T) {
+	fileStore := NewFileStore(filepath.Join(t.TempDir(), "state.json"))
+	wantErr := errors.New("mutation failed")
+
+	err := fileStore.Update(func(state *domain.State) error {
+		state.LastLedger = 99
+		return wantErr
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("update error got %v want %v", err, wantErr)
+	}
+
+	loaded, err := fileStore.Load()
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if loaded.LastLedger != 0 {
+		t.Fatalf("failed mutation was persisted, last ledger=%d", loaded.LastLedger)
+	}
+}
+
+func TestStoreSaveUsesPrivateAtomicFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "state.json")
+	store := &Store{
+		LastLedger: 1,
+		Sends:      map[string]SendRecord{},
+		Events:     map[string]EventRecord{},
+	}
+
+	if err := store.Save(path); err != nil {
+		t.Fatalf("save store: %v", err)
+	}
+
+	dir := filepath.Dir(path)
+	temps, err := filepath.Glob(filepath.Join(dir, ".state.json.tmp-*"))
+	if err != nil {
+		t.Fatalf("glob temps: %v", err)
+	}
+	if len(temps) != 0 {
+		t.Fatalf("temp state files were not cleaned up: %v", temps)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	assertFileMode(t, path, 0o600)
+	assertFileMode(t, dir, 0o700)
 }
 
 func TestLoadInitializesNilMapsFromFile(t *testing.T) {
@@ -178,5 +262,16 @@ func TestStoreMarkEventDeduplicatesAndAdvancesLedger(t *testing.T) {
 	}
 	if store.LastLedger != 10 {
 		t.Fatalf("last ledger got %d want 10", store.LastLedger)
+	}
+}
+
+func assertFileMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	if got := info.Mode().Perm(); got != want {
+		t.Fatalf("%s mode got %o want %o", path, got, want)
 	}
 }

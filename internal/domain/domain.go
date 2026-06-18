@@ -31,6 +31,15 @@ type PaymentRequest struct {
 	Wait           bool
 }
 
+type UnsignedPayment struct {
+	Fields map[string]any
+}
+
+type SignedPayment struct {
+	Blob string
+	Hash string
+}
+
 type TransactionState string
 
 const (
@@ -48,15 +57,27 @@ type PaymentResult struct {
 	Validated      bool
 }
 
+type PaymentRecord struct {
+	IdempotencyKey string
+	TxHash         string
+	Destination    string
+	AmountDrops    string
+	Wait           bool
+	State          string
+	EngineResult   string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
 type TransactionEvent struct {
-	EventID     string `json:"event_id"`
-	TxHash      string `json:"tx_hash"`
-	Account     string `json:"account"`
-	Destination string `json:"destination,omitempty"`
-	AmountDrops string `json:"amount_drops,omitempty"`
-	Direction   string `json:"direction"`
-	LedgerIndex uint64 `json:"ledger_index"`
-	Validated   bool   `json:"validated"`
+	EventID     string
+	TxHash      string
+	Account     string
+	Destination string
+	AmountDrops string
+	Direction   string
+	LedgerIndex uint64
+	Validated   bool
 }
 
 type DeliveredEvent struct {
@@ -64,4 +85,39 @@ type DeliveredEvent struct {
 	TxHash      string
 	LedgerIndex uint64
 	DeliveredAt time.Time
+}
+
+type State struct {
+	LastLedger uint64
+	Sends      map[string]PaymentRecord
+	Events     map[string]DeliveredEvent
+}
+
+func NewState() *State {
+	return &State{
+		Sends:  make(map[string]PaymentRecord),
+		Events: make(map[string]DeliveredEvent),
+	}
+}
+
+func (s *State) EnsureMaps() {
+	if s.Sends == nil {
+		s.Sends = make(map[string]PaymentRecord)
+	}
+	if s.Events == nil {
+		s.Events = make(map[string]DeliveredEvent)
+	}
+}
+
+func (s *State) SeenEvent(eventID string) bool {
+	_, ok := s.Events[eventID]
+	return ok
+}
+
+func (s *State) MarkEvent(event DeliveredEvent) {
+	s.EnsureMaps()
+	s.Events[event.EventID] = event
+	if event.LedgerIndex > s.LastLedger {
+		s.LastLedger = event.LedgerIndex
+	}
 }

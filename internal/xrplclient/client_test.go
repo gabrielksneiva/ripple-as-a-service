@@ -19,19 +19,39 @@ func TestNewRejectsUnsupportedNetwork(t *testing.T) {
 	}
 }
 
+func TestFaucetProviderSelection(t *testing.T) {
+	for _, network := range []string{"testnet", "devnet"} {
+		t.Run(network, func(t *testing.T) {
+			provider, err := faucetProvider(network)
+			if err != nil {
+				t.Fatalf("faucet provider: %v", err)
+			}
+			if provider == nil {
+				t.Fatalf("expected faucet provider")
+			}
+		})
+	}
+	if _, err := faucetProvider("sidechain"); err == nil || !strings.Contains(err.Error(), "unsupported network") {
+		t.Fatalf("expected unsupported network error, got %v", err)
+	}
+}
+
 func TestClientMethodsRespectCanceledContext(t *testing.T) {
 	client := &Client{}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if err := client.Fund(ctx, domain.WalletCredentials{}); err == nil {
+	if err := client.Fund(ctx, "r9cZA1mLK5R5Am25ArfXFmqgNwjZgnfk59"); err == nil {
 		t.Fatalf("Fund should return canceled context")
 	}
 	if _, err := client.BalanceDrops(ctx, "r9cZA1mLK5R5Am25ArfXFmqgNwjZgnfk59"); err == nil {
 		t.Fatalf("BalanceDrops should return canceled context")
 	}
-	if _, err := client.SendXRP(ctx, domain.WalletCredentials{}, "r9cZA1mLK5R5Am25ArfXFmqgNwjZgnfk59", "1", false); err == nil {
-		t.Fatalf("SendXRP should return canceled context")
+	if _, err := client.BuildXRPPayment(ctx, "r9cZA1mLK5R5Am25ArfXFmqgNwjZgnfk59", "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1", "1"); err == nil {
+		t.Fatalf("BuildXRPPayment should return canceled context")
+	}
+	if _, err := client.SubmitSignedXRP(ctx, domain.SignedPayment{Blob: "signed"}, false); err == nil {
+		t.Fatalf("SubmitSignedXRP should return canceled context")
 	}
 	if _, _, _, err := client.AccountTransactions(ctx, "r9cZA1mLK5R5Am25ArfXFmqgNwjZgnfk59", 0, 1, nil); err == nil {
 		t.Fatalf("AccountTransactions should return canceled context")
@@ -40,12 +60,9 @@ func TestClientMethodsRespectCanceledContext(t *testing.T) {
 
 func TestFundRejectsInvalidSeedBeforeFaucet(t *testing.T) {
 	client := &Client{}
-	err := client.Fund(context.Background(), domain.WalletCredentials{
-		Address: "r9cZA1mLK5R5Am25ArfXFmqgNwjZgnfk59",
-		Seed:    domain.SensitiveString("not-a-seed"),
-	})
-	if err == nil || !strings.Contains(err.Error(), "derive XRPL wallet") {
-		t.Fatalf("expected derive wallet error, got %v", err)
+	err := client.Fund(context.Background(), "not-an-address")
+	if err == nil || !strings.Contains(err.Error(), "invalid classic") {
+		t.Fatalf("expected invalid address error, got %v", err)
 	}
 }
 
@@ -54,14 +71,17 @@ func TestLocalValidationRejectsInvalidInputsBeforeRPC(t *testing.T) {
 	if _, err := client.BalanceDrops(context.Background(), "not-an-address"); err == nil || !strings.Contains(err.Error(), "invalid classic") {
 		t.Fatalf("expected invalid balance address error, got %v", err)
 	}
-	if _, err := client.SendXRP(context.Background(), domain.WalletCredentials{}, "not-an-address", "1", false); err == nil || !strings.Contains(err.Error(), "derive XRPL wallet") {
-		t.Fatalf("expected invalid wallet error before destination validation, got %v", err)
+	if _, err := client.BuildXRPPayment(context.Background(), "not-an-address", "r9cZA1mLK5R5Am25ArfXFmqgNwjZgnfk59", "1"); err == nil || !strings.Contains(err.Error(), "invalid source") {
+		t.Fatalf("expected invalid source error, got %v", err)
 	}
-	if _, err := client.sendXRP(nil, "not-an-address", "1", false); err == nil || !strings.Contains(err.Error(), "invalid destination") {
+	if _, err := client.buildXRPPayment("rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1", "not-an-address", "1"); err == nil || !strings.Contains(err.Error(), "invalid destination") {
 		t.Fatalf("expected invalid destination error, got %v", err)
 	}
-	if _, err := client.sendXRP(nil, "r9cZA1mLK5R5Am25ArfXFmqgNwjZgnfk59", "0", false); err == nil || !strings.Contains(err.Error(), "invalid amount") {
+	if _, err := client.buildXRPPayment("rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1", "r9cZA1mLK5R5Am25ArfXFmqgNwjZgnfk59", "0"); err == nil || !strings.Contains(err.Error(), "invalid amount") {
 		t.Fatalf("expected invalid amount error, got %v", err)
+	}
+	if _, err := client.SubmitSignedXRP(context.Background(), domain.SignedPayment{}, false); err == nil || !strings.Contains(err.Error(), "blob is required") {
+		t.Fatalf("expected missing signed blob error, got %v", err)
 	}
 	if _, _, _, err := client.AccountTransactions(context.Background(), "not-an-address", 0, 20, nil); err == nil || !strings.Contains(err.Error(), "invalid classic") {
 		t.Fatalf("expected invalid account_tx address error, got %v", err)
@@ -102,7 +122,7 @@ func TestEventFromAccountTxHandlesIncomingAndNonPayment(t *testing.T) {
 			"TransactionType": "Payment",
 			"Account":         "rSender",
 			"Destination":     "rReceiver",
-			"Amount":          uint64(2000),
+			"Amount":          "2000",
 		},
 	})
 	if incoming.Direction != "incoming" {
@@ -110,6 +130,25 @@ func TestEventFromAccountTxHandlesIncomingAndNonPayment(t *testing.T) {
 	}
 	if incoming.AmountDrops != "2000" {
 		t.Fatalf("incoming amount got %q", incoming.AmountDrops)
+	}
+
+	issuedCurrency := eventFromAccountTx("rReceiver", account.Transaction{
+		Hash:        common.LedgerHash("JKL"),
+		LedgerIndex: 126,
+		Validated:   true,
+		Tx: transaction.FlatTransaction{
+			"TransactionType": "Payment",
+			"Account":         "rSender",
+			"Destination":     "rReceiver",
+			"Amount": map[string]any{
+				"currency": "USD",
+				"issuer":   "rIssuer",
+				"value":    "1",
+			},
+		},
+	})
+	if issuedCurrency.TxHash != "" {
+		t.Fatalf("issued currency payment should be ignored, got %#v", issuedCurrency)
 	}
 
 	nonPayment := eventFromAccountTx("rReceiver", account.Transaction{
@@ -120,7 +159,7 @@ func TestEventFromAccountTxHandlesIncomingAndNonPayment(t *testing.T) {
 			"TransactionType": "AccountSet",
 		},
 	})
-	if nonPayment.Direction != "unknown" {
-		t.Fatalf("non-payment direction got %q", nonPayment.Direction)
+	if nonPayment.TxHash != "" {
+		t.Fatalf("non-payment should be ignored, got %#v", nonPayment)
 	}
 }

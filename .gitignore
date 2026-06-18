@@ -4,6 +4,10 @@
 
 /data/
 /coverage.out
+/coverage
+/coverage-*
+/coverage_*.txt
 /bin/
+/*.exe
 
 *.log

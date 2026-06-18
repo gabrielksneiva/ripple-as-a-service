@@ -1,7 +1,16 @@
-.PHONY: setup fmt lint test test-race test-cover fuzz security build run docker-up docker-down
+GOVULNCHECK_VERSION ?= latest
+GOSEC_VERSION ?= latest
+GOLANGCI_LINT_VERSION ?= latest
+
+.PHONY: setup tools fmt lint test test-race test-cover fuzz security build run docker-up docker-down
 
 setup:
 	go mod download
+
+tools:
+	go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
+	go install github.com/securego/gosec/v2/cmd/gosec@$(GOSEC_VERSION)
+	go install github.com/golangci/golangci-lint/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 
 fmt:
 	go fmt ./...

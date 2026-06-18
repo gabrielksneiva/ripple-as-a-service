@@ -6,9 +6,11 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"ripple-as-a-service/internal/config"
 	"ripple-as-a-service/internal/domain"
@@ -45,6 +47,50 @@ func TestMainPrintsHelp(t *testing.T) {
 	}
 }
 
+func TestMainReturnsNonZeroForInvalidCommand(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=TestHelperMain", "--", "not-a-command")
+	cmd.Env = append(os.Environ(),
+		"GO_WANT_HELPER_MAIN=1",
+		"RAAS_NETWORK=testnet",
+		"RAAS_RPC_URL=http://127.0.0.1:1/",
+		"RAAS_RPC_TIMEOUT=1ms",
+		"RAAS_WALLET_FILE="+filepath.Join(t.TempDir(), "wallet.json"),
+		"RAAS_STATE_FILE="+filepath.Join(t.TempDir(), "state.json"),
+	)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected helper main to exit non-zero, output=%s", out)
+	}
+	if !strings.Contains(string(out), `unknown command "not-a-command"`) {
+		t.Fatalf("unexpected output: %s", out)
+	}
+}
+
+func TestHelperMain(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_MAIN") != "1" {
+		return
+	}
+	for i, arg := range os.Args {
+		if arg == "--" {
+			os.Args = append([]string{"raas"}, os.Args[i+1:]...)
+			main()
+			return
+		}
+	}
+	t.Fatalf("missing helper separator")
+}
+
+func TestRunReturnsConfigError(t *testing.T) {
+	t.Setenv("RAAS_NETWORK", "mainnet")
+	err := run([]string{"wallet", "show"})
+	if err == nil {
+		t.Fatalf("expected config error")
+	}
+	if !strings.Contains(err.Error(), "mainnet is intentionally blocked") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestRunUnknownCommandReturnsError(t *testing.T) {
 	t.Setenv("RAAS_NETWORK", "testnet")
 	t.Setenv("RAAS_RPC_URL", "http://127.0.0.1:1/")
@@ -63,7 +109,7 @@ func TestRunUnknownCommandReturnsError(t *testing.T) {
 
 func TestRunDispatchesWalletShowWithLocalConfig(t *testing.T) {
 	walletFile := filepath.Join(t.TempDir(), "wallet.json")
-	if _, err := walletstore.Create(walletFile, "passphrase"); err != nil {
+	if _, err := walletstore.Create(walletFile, "local test passphrase with entropy"); err != nil {
 		t.Fatalf("create wallet: %v", err)
 	}
 	t.Setenv("RAAS_NETWORK", "testnet")
@@ -194,7 +240,7 @@ func TestRunFaucetAndBalanceUseLedgerService(t *testing.T) {
 		},
 	}
 	gateway := &fakeLedgerGateway{balanceDrops: "1234567"}
-	ledger := usecase.NewLedgerService(repo, gateway, txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")))
+	ledger := usecase.NewLedgerService(repo, gateway, &fakePaymentSigner{}, txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")))
 	cfg := config.Config{Network: config.NetworkDevnet}
 
 	faucetOut := captureStdout(t, func() {
@@ -226,7 +272,7 @@ func TestRunFaucetPropagatesGatewayError(t *testing.T) {
 	wantErr := errors.New("fund failed")
 	repo := &fakeWalletRepository{loaded: domain.WalletCredentials{Address: "rLoaded"}}
 	gateway := &fakeLedgerGateway{fundErr: wantErr}
-	ledger := usecase.NewLedgerService(repo, gateway, txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")))
+	ledger := usecase.NewLedgerService(repo, gateway, &fakePaymentSigner{}, txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")))
 
 	if err := runFaucet(context.Background(), config.Config{}, ledger); !errors.Is(err, wantErr) {
 		t.Fatalf("error got %v want %v", err, wantErr)
@@ -237,7 +283,7 @@ func TestRunBalancePropagatesGatewayError(t *testing.T) {
 	wantErr := errors.New("balance failed")
 	repo := &fakeWalletRepository{loaded: domain.WalletCredentials{Address: "rLoaded"}}
 	gateway := &fakeLedgerGateway{balanceErr: wantErr}
-	ledger := usecase.NewLedgerService(repo, gateway, txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")))
+	ledger := usecase.NewLedgerService(repo, gateway, &fakePaymentSigner{}, txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")))
 
 	if err := runBalance(context.Background(), config.Config{}, ledger); !errors.Is(err, wantErr) {
 		t.Fatalf("error got %v want %v", err, wantErr)
@@ -258,7 +304,7 @@ func TestRunSendSubmitsParsedDropsWithIdempotencyKey(t *testing.T) {
 			EngineResult: "tesSUCCESS",
 		},
 	}
-	ledger := usecase.NewLedgerService(repo, gateway, txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")))
+	ledger := usecase.NewLedgerService(repo, gateway, &fakePaymentSigner{}, txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")))
 
 	out := captureStdout(t, func() {
 		if err := runSend(context.Background(), ledger, []string{
@@ -286,7 +332,7 @@ func TestRunSendSubmitsParsedDropsWithIdempotencyKey(t *testing.T) {
 }
 
 func TestRunMonitorRejectsInvalidFlagsBeforeWalletLoad(t *testing.T) {
-	err := runMonitor(config.Config{}, nil, nil, []string{"-unknown"})
+	err := runMonitor(context.Background(), config.Config{}, nil, nil, []string{"-unknown"})
 	if err == nil {
 		t.Fatalf("expected flag parsing error")
 	}
@@ -299,9 +345,22 @@ func TestRunMonitorPropagatesWalletLoadError(t *testing.T) {
 	wantErr := errors.New("load wallet")
 	wallets := usecase.NewWalletService(&fakeWalletRepository{loadErr: wantErr})
 
-	err := runMonitor(config.Config{}, wallets, nil, nil)
+	err := runMonitor(context.Background(), config.Config{}, wallets, nil, nil)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("error got %v want %v", err, wantErr)
+	}
+}
+
+func TestRunMonitorWithContextStopsOnCancellation(t *testing.T) {
+	gateway := &fakeLedgerGateway{}
+	monitorSvc := usecase.NewMonitorService(gateway, txstore.NewFileStore(filepath.Join(t.TempDir(), "state.json")))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := runMonitorWithContext(ctx, config.Config{Network: config.NetworkTestnet}, "rLoaded", monitorSvc, "http://127.0.0.1:1", time.Hour)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("runMonitorWithContext error got %v want %v", err, context.Canceled)
 	}
 }
 
@@ -366,9 +425,10 @@ type fakeLedgerGateway struct {
 	sentAmountDrops string
 	sentWait        bool
 	sendResult      domain.PaymentResult
+	txCalls         int
 }
 
-func (g *fakeLedgerGateway) Fund(context.Context, domain.WalletCredentials) error {
+func (g *fakeLedgerGateway) Fund(context.Context, string) error {
 	g.funded = true
 	return g.fundErr
 }
@@ -381,13 +441,24 @@ func (g *fakeLedgerGateway) BalanceDrops(_ context.Context, address string) (str
 	return g.balanceDrops, nil
 }
 
-func (g *fakeLedgerGateway) SendXRP(_ context.Context, _ domain.WalletCredentials, destination, amountDrops string, wait bool) (domain.PaymentResult, error) {
+func (g *fakeLedgerGateway) BuildXRPPayment(_ context.Context, _ string, destination, amountDrops string) (domain.UnsignedPayment, error) {
 	g.sentDestination = destination
 	g.sentAmountDrops = amountDrops
+	return domain.UnsignedPayment{Fields: map[string]any{"Destination": destination, "Amount": amountDrops}}, nil
+}
+
+func (g *fakeLedgerGateway) SubmitSignedXRP(_ context.Context, _ domain.SignedPayment, wait bool) (domain.PaymentResult, error) {
 	g.sentWait = wait
 	return g.sendResult, nil
 }
 
 func (g *fakeLedgerGateway) AccountTransactions(context.Context, string, uint64, int, any) ([]domain.TransactionEvent, uint64, any, error) {
+	g.txCalls++
 	return nil, 0, nil, nil
+}
+
+type fakePaymentSigner struct{}
+
+func (fakePaymentSigner) SignPayment(context.Context, domain.WalletCredentials, domain.UnsignedPayment) (domain.SignedPayment, error) {
+	return domain.SignedPayment{Blob: "signed-blob", Hash: "ABC"}, nil
 }
