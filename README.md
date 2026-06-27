@@ -78,40 +78,60 @@ make tools
 
 ## Uso
 
+Os comandos abaixo assumem que as variaveis de ambiente ja foram definidas na sessao ou carregadas com `scripts/load-env.ps1`.
+
+Ver comandos disponiveis:
+
+```bash
+make raas-help
+make raas-examples
+```
+
 Criar carteira local:
 
 ```bash
-go run ./cmd/raas wallet create
+make wallet-create
 ```
 
 Mostrar endereco publico:
 
 ```bash
-go run ./cmd/raas wallet show
+make wallet-show
 ```
 
 Financiar via faucet da testnet/devnet:
 
 ```bash
-go run ./cmd/raas faucet
+make faucet
 ```
 
 Consultar saldo:
 
 ```bash
-go run ./cmd/raas balance
+make balance
 ```
 
 Enviar XRP de teste:
 
 ```bash
-go run ./cmd/raas send --to rDESTINO --amount-xrp 1.25 --idempotency-key demo-001 --wait
+make send TO=rDESTINO AMOUNT_XRP=1.25 IDEMPOTENCY_KEY=demo-001 WAIT=--wait
 ```
 
 Monitorar a carteira e enviar webhooks assinados:
 
 ```bash
-go run ./cmd/raas monitor --webhook-url http://localhost:8080/xrpl/webhook
+make monitor WEBHOOK_URL=http://localhost:8080/xrpl/webhook POLL_INTERVAL=10s
+```
+
+Equivalentes diretos no PowerShell, sem `make`:
+
+```powershell
+go run ./cmd/raas wallet create
+go run ./cmd/raas wallet show
+go run ./cmd/raas faucet
+go run ./cmd/raas balance
+go run ./cmd/raas send --to rDESTINO --amount-xrp 1.25 --idempotency-key demo-001 --wait
+go run ./cmd/raas monitor --webhook-url http://localhost:8080/xrpl/webhook --poll-interval 10s
 ```
 
 Headers do webhook:

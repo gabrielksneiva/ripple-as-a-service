@@ -29,6 +29,21 @@ GNU Make is optional on Windows. The supported PowerShell equivalents are:
 | `make docker-up` | `docker compose up -d` |
 | `make docker-down` | `docker compose down` |
 
+## RAAS operational targets
+
+These Make targets wrap the CLI without changing behavior:
+
+| Make target | CLI equivalent |
+| --- | --- |
+| `make raas-help` | `go run ./cmd/raas --help` |
+| `make raas-examples` | Prints local examples |
+| `make wallet-create` | `go run ./cmd/raas wallet create` |
+| `make wallet-show` | `go run ./cmd/raas wallet show` |
+| `make faucet` | `go run ./cmd/raas faucet` |
+| `make balance` | `go run ./cmd/raas balance` |
+| `make send TO=rDESTINO AMOUNT_XRP=1.25 IDEMPOTENCY_KEY=demo-001 WAIT=--wait` | `go run ./cmd/raas send --to rDESTINO --amount-xrp 1.25 --idempotency-key demo-001 --wait` |
+| `make monitor WEBHOOK_URL=http://localhost:8080/xrpl/webhook POLL_INTERVAL=10s` | `go run ./cmd/raas monitor --webhook-url http://localhost:8080/xrpl/webhook --poll-interval 10s` |
+
 ## Tooling prerequisites
 
 - `go test -race ./...` requires cgo and a C compiler. On Windows, install a GCC toolchain such as MSYS2/MinGW-w64 and ensure `gcc.exe` is in `PATH`.
